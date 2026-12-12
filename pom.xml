@@ -116,6 +116,28 @@
                     </excludes>
                 </configuration>
             </plugin>
+            <!-- Exposes ${org.mockito:mockito-core:jar} for the surefire argLine below. -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-dependency-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <goals>
+                            <goal>properties</goal>
+                        </goals>
+                    </execution>
+                </executions>
+            </plugin>
+            <!-- Load Mockito's inline mock maker as a Java agent instead of self-attaching at
+                 runtime: dynamic attach is deprecated since JDK 21 and fails in some container
+                 environments ("Could not initialize plugin: interface MockMaker"). -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-surefire-plugin</artifactId>
+                <configuration>
+                    <argLine>-javaagent:${org.mockito:mockito-core:jar}</argLine>
+                </configuration>
+            </plugin>
         </plugins>
     </build>
 </project>

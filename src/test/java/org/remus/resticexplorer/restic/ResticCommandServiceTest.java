@@ -194,9 +194,11 @@ class ResticCommandServiceTest {
         long start = System.nanoTime();
         assertThatThrownBy(() -> service.getStats(repo, "raw-data"))
                 .isInstanceOf(ResticCommandTimeoutException.class);
-        // The timeout must actually fire -- i.e. not be blocked behind a blocking read.
+        // The timeout must actually fire -- i.e. not be blocked behind a blocking read (the fake
+        // would hang for 300 s). Worst case by design: 2 s timeout + 5 s SIGTERM grace + 2x 2 s
+        // stream join; the margin above that absorbs slow CI nodes.
         double elapsedSeconds = (System.nanoTime() - start) / 1e9;
-        assertThat(elapsedSeconds).isLessThan(15);
+        assertThat(elapsedSeconds).isLessThan(30);
 
         // The forked grandchild (the "ssh" process) must be reaped by the process-tree kill.
         assertThat(Files.exists(pidFile)).isTrue();
@@ -288,9 +290,25 @@ class ResticCommandServiceTest {
         }
     }
 
-    /** True while a process with the given pid is still present in the process table. */
+    /**
+     * True while a process with the given pid is still running. A zombie (exited, but not yet
+     * reaped by its parent) counts as dead: in containers without an init process (e.g. a CI pod
+     * whose PID 1 is {@code sleep infinity}) killed orphans stay zombies forever, although they
+     * no longer run or hold any file descriptors.
+     */
     private static boolean pidAlive(long pid) {
-        return ProcessHandle.allProcesses().anyMatch(p -> p.pid() == pid);
+        Path stat = Path.of("/proc", Long.toString(pid), "stat");
+        if (Files.isReadable(stat)) {
+            try {
+                String content = Files.readString(stat, StandardCharsets.UTF_8);
+                // Format: "pid (comm) state ..." -- comm may contain spaces/parentheses.
+                char state = content.substring(content.lastIndexOf(')') + 1).trim().charAt(0);
+                return state != 'Z' && state != 'X';
+            } catch (IOException | RuntimeException e) {
+                return false; // vanished while reading
+            }
+        }
+        return ProcessHandle.of(pid).map(ProcessHandle::isAlive).orElse(false);
     }
 
     private ResticRepository s3Repo() {
