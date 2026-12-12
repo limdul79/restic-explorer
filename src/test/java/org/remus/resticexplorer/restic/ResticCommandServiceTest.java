@@ -10,6 +10,7 @@ import org.remus.resticexplorer.repository.data.ResticRepository;
 import tools.jackson.databind.ObjectMapper;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -208,6 +209,83 @@ class ResticCommandServiceTest {
         assertThat(pidAlive(grandchildPid))
                 .as("grandchild (ssh stand-in) pid %d must be reaped, not orphaned to PID 1", grandchildPid)
                 .isFalse();
+    }
+
+    /**
+     * restic exits successfully but leaves an orphaned child (ssh stand-in) behind that still
+     * holds the inherited stdout pipe. Previously the drain thread blocked on that pipe forever
+     * (leaking a thread per scan) and the orphan was never reaped. Now the child is recorded
+     * while restic runs and killed once restic has exited.
+     */
+    @Test
+    void getStats_exitsButLeavesOrphanHoldingStdout_killsOrphanAndReturnsOutput() throws Exception {
+        Path pidFile = tempDir.resolve("orphan.pid");
+        Path script = tempDir.resolve("restic");
+        Files.writeString(script,
+                "#!/bin/sh\n"
+                        + "( exec sleep 300 ) &\n"
+                        + "echo \"$!\" > " + pidFile + "\n"
+                        + "printf '%s' '{\"total_size\":7}'\n"
+                        + "sleep 1\n"
+                        + "exit 0\n",
+                StandardCharsets.UTF_8);
+        Files.setPosixFilePermissions(script, PosixFilePermissions.fromString("rwxr-xr-x"));
+        injectBinary(service, script.toString());
+
+        long start = System.nanoTime();
+        Map<String, Object> stats = service.getStats(s3Repo(), "raw-data");
+        double elapsedSeconds = (System.nanoTime() - start) / 1e9;
+
+        assertThat(asLong(stats, "total_size")).isEqualTo(7L);
+        assertThat(elapsedSeconds).isLessThan(10);
+        long orphanPid = Long.parseLong(Files.readString(pidFile, StandardCharsets.UTF_8).trim());
+        awaitDead(orphanPid);
+        assertThat(pidAlive(orphanPid))
+                .as("orphaned child pid %d must be killed after restic exited", orphanPid)
+                .isFalse();
+        assertThat(Thread.getAllStackTraces().keySet())
+                .noneMatch(t -> t.getName().startsWith("restic-std") && t.isAlive());
+    }
+
+    /**
+     * Closing the download stream early (client abort) must terminate restic dump and its
+     * ssh child instead of leaving them running forever.
+     */
+    @Test
+    void downloadSnapshot_closedEarly_terminatesProcessTree() throws Exception {
+        Path pidFile = tempDir.resolve("dump-child.pid");
+        Path script = tempDir.resolve("restic");
+        Files.writeString(script,
+                "#!/bin/sh\n"
+                        + "( exec sleep 300 ) &\n"
+                        + "echo \"$!\" > " + pidFile + "\n"
+                        + "printf 'partial'\n"
+                        + "exec sleep 300\n",
+                StandardCharsets.UTF_8);
+        Files.setPosixFilePermissions(script, PosixFilePermissions.fromString("rwxr-xr-x"));
+        injectBinary(service, script.toString());
+
+        InputStream in = service.downloadSnapshot(s3Repo(), "abc123");
+        assertThat(in.readNBytes(7)).isEqualTo("partial".getBytes(StandardCharsets.UTF_8));
+        long deadline = System.currentTimeMillis() + 3000;
+        while (!Files.exists(pidFile) && System.currentTimeMillis() < deadline) {
+            Thread.sleep(50);
+        }
+        long childPid = Long.parseLong(Files.readString(pidFile, StandardCharsets.UTF_8).trim());
+
+        in.close();
+
+        awaitDead(childPid);
+        assertThat(pidAlive(childPid))
+                .as("ssh stand-in pid %d of restic dump must be terminated on close", childPid)
+                .isFalse();
+    }
+
+    private static void awaitDead(long pid) throws InterruptedException {
+        long deadline = System.currentTimeMillis() + 3000;
+        while (pidAlive(pid) && System.currentTimeMillis() < deadline) {
+            Thread.sleep(50);
+        }
     }
 
     /** True while a process with the given pid is still present in the process table. */

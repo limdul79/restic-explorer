@@ -10,23 +10,35 @@ import org.springframework.stereotype.Service;
 import tools.jackson.core.type.TypeReference;
 import tools.jackson.databind.ObjectMapper;
 
-import java.io.BufferedReader;
+import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.io.Reader;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 @Service
 @Slf4j
 public class ResticCommandService {
+
+    /** How long to wait for the drain threads after the process has exited / been killed. */
+    private static final long STREAM_JOIN_MILLIS = 2000;
+    /** Grace period between SIGTERM and SIGKILL when terminating a restic process. */
+    private static final long TERMINATE_GRACE_SECONDS = 5;
+    /** Interval at which restic's child processes are recorded while waiting for it. */
+    private static final long DESCENDANT_POLL_NANOS = TimeUnit.MILLISECONDS.toNanos(500);
 
     private final Map<String, ResticRepositoryProvider> providers;
     private final ObjectMapper objectMapper;
@@ -132,12 +144,16 @@ public class ResticCommandService {
         pb.environment().putAll(env);
         pb.redirectErrorStream(false);
 
+        Process process;
         try {
-            Process process = pb.start();
-            return process.getInputStream();
+            process = pb.start();
         } catch (Exception e) {
             throw new ResticCommandException("Failed to start restic dump: " + e.getMessage(), e);
         }
+        // stderr must be drained, otherwise restic blocks once the pipe buffer is full and the
+        // download hangs forever.
+        StreamDrainer err = new StreamDrainer(process.getErrorStream(), "restic-dump-stderr-" + process.pid());
+        return new ProcessInputStream(process, err, snapshotId);
     }
 
     private String executeCommand(ResticRepository repository, String... args) {
@@ -158,44 +174,47 @@ public class ResticCommandService {
         pb.environment().putAll(env);
         pb.redirectErrorStream(false);
 
+        Process process = null;
+        // Every process restic spawned (e.g. the ssh process of the SFTP backend) that we have
+        // seen while restic was alive. Once restic exits, its children are reparented and no
+        // longer reachable through process.toHandle().descendants(), so we remember them here.
+        Set<ProcessHandle> knownDescendants = new LinkedHashSet<>();
         try {
-            Process process = pb.start();
+            process = pb.start();
 
-            // Drain stdout and stderr on background threads. If we read inline (as the old
-            // code did), readAll() blocks until EOF and the timeout below is never reached: a
-            // hung restic/ssh process keeps its stream open, so the read blocks forever and the
-            // process is never reaped. Draining on side threads lets waitFor() act as the real
-            // gate, and the tree-kill below reaps the ssh grandchild that a plain
-            // destroyForcibly() would miss.
-            StringBuilder out = new StringBuilder();
-            StringBuilder err = new StringBuilder();
-            Thread outThread = drainTo(process.getInputStream(), out);
-            Thread errThread = drainTo(process.getErrorStream(), err);
-            outThread.start();
-            errThread.start();
+            // Drain stdout and stderr on background threads. If we read inline, the read blocks
+            // until EOF and the timeout below is never reached: a hung restic/ssh process keeps
+            // its stream open, so the read blocks forever and the process is never reaped.
+            StreamDrainer out = new StreamDrainer(process.getInputStream(), "restic-stdout-" + process.pid());
+            StreamDrainer err = new StreamDrainer(process.getErrorStream(), "restic-stderr-" + process.pid());
 
-            boolean finished = process.waitFor(timeoutSeconds, TimeUnit.SECONDS);
+            boolean finished = waitForAndTrackDescendants(process, knownDescendants);
             if (!finished) {
-                killProcessTree(process);
-                outThread.join(2000);
-                errThread.join(2000);
+                terminateProcessTree(process, knownDescendants);
+                out.await(STREAM_JOIN_MILLIS);
+                err.await(STREAM_JOIN_MILLIS);
                 throw new ResticCommandTimeoutException(timeoutSeconds);
             }
 
-            outThread.join(2000);
-            errThread.join(2000);
+            // restic normally waits for its ssh child, but after a crash or error an orphaned
+            // child may survive. It would keep the inherited stdout/stderr pipes open (blocking
+            // the drain threads forever) and hold an idle network session, so kill it.
+            killLingering(knownDescendants);
+
+            boolean outComplete = out.await(STREAM_JOIN_MILLIS);
+            boolean errComplete = err.await(STREAM_JOIN_MILLIS);
+            if (!errComplete) {
+                log.warn("restic stderr (pid {}) still open after process exit; output may be truncated",
+                        process.pid());
+            }
 
             int exitCode = process.exitValue();
+            String stderr = err.content();
             if (exitCode != 0) {
-                // Make sure the process tree (restic + any ssh grandchild) is fully reaped
-                // before the caller moves on, so a failed scan never leaks an idle ssh session.
-                killProcessTree(process);
-
                 // Log full details for operators/diagnostics.
-                log.error("Restic command failed (exit code {}), stderr: {}", exitCode, err);
+                log.error("Restic command failed (exit code {}), stderr: {}", exitCode, stderr);
 
                 // Build a sanitized, user-facing message without exposing raw stderr.
-                String stderr = err.toString();
                 String message;
                 if (stderr.contains("unsupported repository version")) {
                     // Use a stable message key that can be localized/resolved in the UI layer.
@@ -207,44 +226,83 @@ public class ResticCommandService {
                 throw new ResticCommandException(message, stderr);
             }
 
-            return out.toString();
+            if (!outComplete) {
+                log.warn("restic stdout (pid {}) still open after process exit", process.pid());
+                throw new ResticCommandException("Restic output incomplete: stdout still open after process exit");
+            }
+            return out.content();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new ResticCommandException("Restic command interrupted", e);
         } catch (Exception e) {
             if (e instanceof ResticCommandException rce) {
                 throw rce;
             }
             throw new ResticCommandException("Failed to execute restic command: " + e.getMessage(), e);
+        } finally {
+            // Safety net for unexpected exceptions / interruption: never leave restic running.
+            if (process != null && process.isAlive()) {
+                terminateProcessTree(process, knownDescendants);
+            }
         }
     }
 
     /**
-     * Reads a stream to EOF into {@code sink} on a daemon thread, so the calling thread is never
-     * blocked waiting for the process to close its output. Swallows IO errors (the process dying
-     * mid-read is the normal case).
+     * Waits up to {@link #timeoutSeconds} for the process to exit while periodically recording
+     * its descendants, so that they can still be cleaned up after restic itself is gone.
+     *
+     * @return {@code true} if the process exited, {@code false} on timeout
      */
-    private Thread drainTo(InputStream in, StringBuilder sink) {
-        Thread t = new Thread(() -> {
-            try (BufferedReader reader = new BufferedReader(new InputStreamReader(in))) {
-                sink.append(readAll(reader));
-            } catch (IOException ignored) {
-                // Process terminated before the stream was fully read; nothing to salvage.
+    private boolean waitForAndTrackDescendants(Process process, Set<ProcessHandle> knownDescendants)
+            throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(timeoutSeconds);
+        while (true) {
+            process.toHandle().descendants().forEach(knownDescendants::add);
+            long remaining = deadline - System.nanoTime();
+            if (remaining <= 0) {
+                return false;
             }
-        });
-        t.setDaemon(true);
-        return t;
+            if (process.waitFor(Math.min(remaining, DESCENDANT_POLL_NANOS), TimeUnit.NANOSECONDS)) {
+                return true;
+            }
+        }
     }
 
     /**
-     * Forcefully terminates the process <em>and</em> every descendant (leaf-first, so the {@code
-     * ssh} grandchild restic spawned is reaped before restic itself). A plain
+     * Terminates the process <em>and</em> every descendant. restic first gets a SIGTERM so it can
+     * shut down its ssh session cleanly; whatever is still alive after the grace period is killed
+     * forcibly (leaf-first, so the {@code ssh} grandchild goes before restic itself). A plain
      * {@link Process#destroyForcibly()} only signals the direct child; the SFTP backend's ssh
-     * process is a grandchild and would otherwise be orphaned to PID 1, holding an open network
-     * session indefinitely.
+     * process is a grandchild and would otherwise be orphaned, holding an open network session.
+     *
+     * <p>The descendants are captured <em>before</em> restic is signalled: once restic exits,
+     * its children are reparented and can no longer be found via the process handle.
      */
-    private void killProcessTree(Process process) {
-        process.toHandle().descendants()
-                .sorted(Comparator.reverseOrder())
-                .forEach(ProcessHandle::destroyForcibly);
+    private void terminateProcessTree(Process process, Collection<ProcessHandle> knownDescendants) {
+        Set<ProcessHandle> tree = new LinkedHashSet<>(knownDescendants);
+        process.toHandle().descendants().forEach(tree::add);
+
+        if (process.isAlive()) {
+            process.destroy();
+            try {
+                process.waitFor(TERMINATE_GRACE_SECONDS, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+        killLingering(tree);
         process.destroyForcibly();
+    }
+
+    /** Forcibly kills every still-alive process of the given set, leaf-first (highest pid first). */
+    private void killLingering(Collection<ProcessHandle> handles) {
+        handles.stream()
+                .filter(ProcessHandle::isAlive)
+                .sorted(Comparator.reverseOrder())
+                .forEach(h -> {
+                    log.debug("Killing lingering restic child process {}", h.pid());
+                    h.destroyForcibly();
+                });
     }
 
     private ResticRepositoryProvider getProvider(ResticRepository repository) {
@@ -256,12 +314,94 @@ public class ResticCommandService {
         return provider;
     }
 
-    private String readAll(BufferedReader reader) throws IOException {
-        StringBuilder sb = new StringBuilder();
-        String line;
-        while ((line = reader.readLine()) != null) {
-            sb.append(line).append("\n");
+    /**
+     * Reads a stream to EOF on a named daemon thread, so the calling thread is never blocked
+     * waiting for the process to close its output. The content is only read through
+     * {@link #content()}, which is thread-safe even if the drainer is still running.
+     */
+    static final class StreamDrainer {
+        private final Thread thread;
+        private final StringBuilder sink = new StringBuilder();
+
+        StreamDrainer(InputStream in, String name) {
+            thread = new Thread(() -> drain(in), name);
+            thread.setDaemon(true);
+            thread.start();
         }
-        return sb.toString();
+
+        private void drain(InputStream in) {
+            try (Reader reader = new InputStreamReader(in, StandardCharsets.UTF_8)) {
+                char[] buffer = new char[8192];
+                int n;
+                while ((n = reader.read(buffer)) != -1) {
+                    synchronized (sink) {
+                        sink.append(buffer, 0, n);
+                    }
+                }
+            } catch (IOException ignored) {
+                // Process terminated before the stream was fully read; nothing to salvage.
+            }
+        }
+
+        /** @return {@code true} if the stream reached EOF within the given time */
+        boolean await(long millis) throws InterruptedException {
+            thread.join(millis);
+            return !thread.isAlive();
+        }
+
+        String content() {
+            synchronized (sink) {
+                return sink.toString();
+            }
+        }
+    }
+
+    /**
+     * stdout of a {@code restic dump} process. Closing the stream (end of download or client
+     * abort) terminates the restic process tree, so no restic/ssh process outlives the request.
+     */
+    private final class ProcessInputStream extends FilterInputStream {
+        private final Process process;
+        private final StreamDrainer err;
+        private final String snapshotId;
+        private boolean closed;
+
+        ProcessInputStream(Process process, StreamDrainer err, String snapshotId) {
+            super(process.getInputStream());
+            this.process = process;
+            this.err = err;
+            this.snapshotId = snapshotId;
+        }
+
+        @Override
+        public void close() throws IOException {
+            if (closed) {
+                return;
+            }
+            closed = true;
+            try {
+                super.close();
+            } finally {
+                try {
+                    // After EOF restic exits on its own within moments; after a client abort it
+                    // gets SIGPIPE on its next write. Give it a short chance before signalling.
+                    process.waitFor(1, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                if (process.isAlive()) {
+                    // Download aborted (or stream closed early): stop restic and its ssh child.
+                    terminateProcessTree(process, List.of());
+                } else if (process.exitValue() != 0) {
+                    try {
+                        err.await(STREAM_JOIN_MILLIS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                    log.error("restic dump of snapshot {} failed (exit code {}), stderr: {}",
+                            snapshotId, process.exitValue(), err.content());
+                }
+            }
+        }
     }
 }

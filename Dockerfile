@@ -15,7 +15,7 @@ RUN mvn clean package -DskipTests -o
 FROM eclipse-temurin:21-jre-alpine
 
 # Use UID/GID 1000 so bind-mounted SSH keys (owned by the default host user) are readable.
-RUN apk add --no-cache restic rclone ca-certificates openssh-client curl && \
+RUN apk add --no-cache restic rclone ca-certificates openssh-client curl tini && \
     addgroup -g 1000 appgroup && adduser -u 1000 -G appgroup -D appuser && \
     mkdir -p /app/data /app/ssh && chown -R appuser:appgroup /app
 
@@ -29,7 +29,11 @@ EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
     CMD curl -sf http://localhost:8080/actuator/health || exit 1
 
-ENTRYPOINT ["java", \
+# tini runs as PID 1 and reaps orphaned processes. Without it the JVM is PID 1 and never
+# wait()s for orphaned grandchildren (e.g. the ssh process the SFTP backend spawns), so they
+# pile up as zombies until the container's PID limit is exhausted.
+ENTRYPOINT ["/sbin/tini", "--", \
+    "java", \
     "-XX:+UseContainerSupport", \
     "-XX:MaxRAMPercentage=75.0", \
     "-jar", "app.jar", \
